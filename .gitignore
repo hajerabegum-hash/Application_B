@@ -1,0 +1,17 @@
+# Rust
+/backend/target/
+/backend/classroom.db
+/backend/classroom.db-shm
+/backend/classroom.db-wal
+
+# Node
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/
+*.tsbuildinfo
+
+# Local environment and editor files
+**/.env
+.idea/
+.vscode/*
+!.vscode/extensions.json
