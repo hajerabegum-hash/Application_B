@@ -4,9 +4,11 @@ A full-stack classroom/project management application. The Rust API is the autho
 
 ## Architecture
 
-- **Backend:** Axum routes and handlers, Tokio runtime, SQLx queries/migrations, SQLite persistence, Argon2 password hashes, and signed 12-hour JWT bearer tokens.
+- **Backend:** Axum routes and handlers, Tokio runtime, SQLx queries/migrations, SQLite persistence, and Argon2id password hashes.
 - **Frontend:** React + TypeScript + Vite, Tailwind CSS, Axios, React Router, and Lucide icons.
-- **Authorization:** Every protected request authenticates a JWT. Admin-only operations check the account role in Rust. Regular-user task access is checked against the user's seat assignment; group tasks are allowed to users seated at the assigned table.
+- **Authentication:** Successful login creates a cryptographically random opaque session. Only its SHA-256 hash is stored in SQLite; the raw value is sent only in an `HttpOnly`, `SameSite=Lax` cookie. Sessions expire after eight hours and are revoked server-side on logout and password change. Roles are loaded from the database for every request.
+- **Authorization:** Admin-only operations check the account role in Rust. Regular-user task access is checked against the user's seat assignment; group tasks are allowed to users seated at the assigned table.
+- **Browser protection:** Credentialed CORS accepts only configured origins. Every browser state-changing request must carry an allowed `Origin`, in addition to `SameSite` cookie protection. Login failures are throttled to 10 attempts per client IP per minute.
 - **Synchronization:** Kanban status changes call the API and are persisted in SQLite. The floor plan uses the same task rows and subtask counts as Kanban. Reloading either view fetches fresh database state.
 
 ## Database schema
@@ -16,6 +18,7 @@ A full-stack classroom/project management application. The Rust API is the autho
 | Table | Main relationships and constraints |
 |---|---|
 | `users` | Unique username, Argon2 hash, role limited to `admin` or `user` |
+| `auth_sessions` | Revocable session token hashes, user foreign key, and expiry timestamp |
 | `rooms` | Unique room name and creation timestamp |
 | `tables` | Belongs to a room; table name unique within its room |
 | `seats` | Belongs to a table; optional unique regular-user assignment; seat name unique within table |
@@ -33,20 +36,24 @@ Foreign keys use restrictive deletion where removing a parent could orphan class
 
 Commands below assume the repository root.
 
-1. Copy `backend/.env.example` to `backend/.env`. Change `JWT_SECRET` to a long, random value outside local development.
+1. From the repository root, copy `backend/.env.example` to `backend/.env`. The provided configuration is for local development. For deployment, configure `APP_ENV=production`, `COOKIE_SECURE=true`, and `FRONTEND_ORIGINS` with only the exact HTTPS frontend origins. Keep the API behind a TLS-terminating reverse proxy.
+
+   ```powershell
+   Copy-Item 'backend\.env.example' 'backend\.env'
+   ```
 2. From `backend`, run migrations and seed the sample data:
 
    ```powershell
    cd backend
-   cargo run -- seed
+   cargo run --locked -- seed
    ```
 
-   The application applies SQLx migrations automatically at startup; the `seed` command inserts sample rows transactionally and is repeatable.
+   `connect_database` creates the SQLite file if needed and applies all SQLx migrations before the command runs. The development seed inserts sample rows transactionally and is repeatable; it also repairs the documented sample credentials and assignments if an older database already has those sample usernames. Reseeding resets those sample accounts to the credentials below and revokes their active sessions. Seeding is intentionally refused in production.
 3. Start the API in one terminal:
 
    ```powershell
    cd backend
-   cargo run
+   cargo run --locked
    ```
 
    Default API address: `http://127.0.0.1:3000`.
@@ -54,13 +61,15 @@ Commands below assume the repository root.
 
    ```powershell
    cd frontend
-   npm install
+   npm ci
    npm run dev
    ```
 
    Open `http://127.0.0.1:5173`. To use another API base URL, set `VITE_API_URL` before starting Vite (default: `http://127.0.0.1:3000/api`).
 
 SQLite data is written to `backend/classroom.db` by default. Override with `DATABASE_URL`, for example `sqlite://classroom.db`.
+
+To opt into seeding a clean **development** database when the server starts, set `AUTO_SEED=true` in `backend/.env`. It seeds only when there are no users; it does not overwrite a populated database. The default is `false`, and startup refuses this option in production.
 
 ## Sample accounts
 
@@ -70,7 +79,22 @@ SQLite data is written to `backend/classroom.db` by default. Override with `DATA
 | Regular user | `user1` | `User@123` |
 | Regular user | `user2` | `User@123` |
 
-These are fictional development credentials. Do not use them in a deployed environment.
+These are fictional development credentials. Do not use them in a deployed environment. Production accounts do not use the development seed: create the first administrator using the bootstrap command below, then create regular accounts from the admin-only Users page/API.
+
+### First production administrator
+
+After applying migrations, provision the first admin once using a secure environment/secret manager (do not put the password in shell command arguments or source control):
+
+```powershell
+cd backend
+$env:APP_ENV = "production"
+$env:BOOTSTRAP_ADMIN_USERNAME = "workspace-admin"
+$env:BOOTSTRAP_ADMIN_PASSWORD = "<secure 12+ character password>"
+cargo run --release -- bootstrap-admin
+Remove-Item Env:BOOTSTRAP_ADMIN_PASSWORD
+```
+
+Bootstrap is refused if an administrator already exists. The password must be 12-128 characters and contain uppercase, lowercase, and numeric characters. Admins can add regular users at `/api/users`; users can change their own password from the Account security page, which revokes all active sessions.
 
 Seeded room: Room A, with Table A and Table B, two seats at each table, user1 assigned to Seat A1, user2 assigned to Seat B1, a group task for Table A, an individual task for Seat A1, and sample subtasks.
 
@@ -78,10 +102,11 @@ Seeded room: Room A, with Table A and Table B, two seats at each table, user1 as
 
 ```powershell
 cd backend
-cargo test
+cargo fmt --all -- --check
+cargo test --locked
 ```
 
-The backend tests cover input/state validation, restrictive relationships, admin room creation, denial of regular-user room creation, own-seat task updates, unrelated-seat denial, and persisted task/subtask independence and progress counts. Tests create isolated in-memory SQLite databases.
+The backend tests cover successful login and admin room/table/seat/task assignment, denial of regular-user admin actions and unrelated-seat task updates, seed credential/assignment repair, auto-seeding only an empty database, and persisted task/subtask independence and progress counts. Tests create isolated in-memory SQLite databases.
 
 ```powershell
 cd frontend
@@ -91,14 +116,16 @@ npm run build
 
 ## API reference
 
-All routes except health and login require `Authorization: Bearer <token>`. JSON errors use `{"error":"..."}`.
+Login returns the user profile and sets an `HttpOnly` session cookie; JavaScript never receives or stores the session token. Use a cookie jar for direct API clients. Cross-origin browser clients must use credentialed requests and the exact configured `Origin`. All state-changing browser requests (including login) require an allowed `Origin`. JSON errors use `{"error":"..."}`.
 
 | Method | Path | Access / purpose |
 |---|---|---|
-| `POST` | `/api/auth/login` | Public; accepts `{ "username", "password" }`, returns token and user |
+| `POST` | `/api/auth/login` | Accepts `{ "username", "password" }`; sets the session cookie and returns user |
 | `GET` | `/api/auth/me` | Authenticated account |
+| `POST` | `/api/auth/logout` | Revokes current session and clears cookie |
+| `POST` | `/api/auth/password` | Authenticated password change; requires current and new passwords; revokes all account sessions |
 | `GET` | `/api/stats` | Workspace room/table/seat totals and caller-visible task counts |
-| `GET` | `/api/users` | Admin user list (for seat assignment) |
+| `GET`, `POST` | `/api/users` | Admin user list / create regular account (password is Argon2id-hashed) |
 | `GET`, `POST` | `/api/rooms` | List rooms; admin creates |
 | `GET`, `PUT`, `DELETE` | `/api/rooms/:id` | Read room; admin updates/deletes safely |
 | `GET`, `POST` | `/api/rooms/:id/tables` | List tables; admin creates |
@@ -119,31 +146,40 @@ Task assignment payloads require `assignment_type: "group"` with `table_id` and 
 ## Roles and completion rules
 
 - Administrators manage all rooms, tables, seats, users' seat assignments, tasks, and subtasks.
+- Administrators create regular accounts with an initial password; users change that password through Account security.
 - A regular user sees individual tasks assigned to their seat, and group tasks assigned to any table where they hold a seat. Rust checks this permission again before every task/subtask mutation; frontend controls are not trusted as authorization.
 - A task's status is independent of its subtasks. A task may be marked Done even when some subtasks remain incomplete, and completing all subtasks does not automatically change the parent task. Progress is `completed_subtasks / total_subtasks`; a task with no subtasks displays 0%.
 
 ## CI
 
-`.github/workflows/ci.yml` checks out the project, installs stable Rust and Node, runs `cargo check --locked` and `cargo test --locked`, installs frontend dependencies with `npm ci`, and runs the TypeScript/Vite production build. A failed step fails the workflow.
+`.github/workflows/ci.yml` runs for pushes and pull requests. It checks Rust formatting, runs `cargo check --locked` and `cargo test --locked`, installs frontend dependencies with `npm ci`, and runs the TypeScript/Vite production build. A failed step fails the workflow.
 
 ## Acceptance checklist
 
-- [x] Rust/Axum/SQLx SQLite backend and React/TypeScript/Vite frontend
-- [x] Password hashing, signed bearer token authentication, and backend role/assignment authorization
-- [x] Room, table, seat, task, subtask, and floor-plan API routes
-- [x] Repeatable sample seed data and documented credentials
-- [x] Persisted Kanban task status and shared floor-plan data
-- [x] Task and subtask completion are independent; progress is calculated from stored subtasks
-- [x] Automated backend authorization, validation, relationship, and persistence tests
-- [x] GitHub Actions CI workflow
+- [x] Rust/Axum/SQLx SQLite backend, SQL migrations, and React/TypeScript/Vite frontend.
+- [x] Development seed creates an admin, regular users, Room A, two tables with two seats each, a group task, an individual task, and subtasks. Exact fictional login credentials are listed above.
+- [x] Reseeding restores the sample accounts' documented credentials/roles and sample seat assignments; `AUTO_SEED=true` seeds only a database with no users and is refused in production.
+- [x] Admin-only room/table/seat/task/subtask management and regular-user own-seat/table task updates are checked in Rust; unauthorized actions return `403`.
+- [x] Kanban and floor plan read the same persisted SQLite task state.
+- [x] Task status is independent of subtask completion. Subtask completion persists and updates progress counts; completing all subtasks does not change the parent status.
+- [x] SQLite migrations and durable storage preserve task/subtask state across server restarts.
+- [x] CI runs formatting, backend compilation/tests, and frontend production build on pushes and pull requests.
+
+### Manual UI persistence smoke check
+
+1. Seed the database and start the API and frontend using the commands above.
+2. Sign in as `admin`, move a seeded task to a different Kanban column, then open or refresh Floor plan and confirm its status/count reflects the update.
+3. Stop and restart the API without changing `DATABASE_URL`, reload the page, and confirm the updated task status remains.
+4. Sign in as `user1`; verify assigned Seat A1/Table A tasks are visible and try an unrelated task update through the API or UI. The server must reject that update with `403`.
 
 ## Known limitations
 
+- Sessions are opaque, database-backed `HttpOnly` cookies with a fixed eight-hour lifetime; there is no SSO or persistent “remember me” flow. Direct API clients need a cookie jar and an allowed `Origin`. The login limiter is in-memory and per process, so production deployments with multiple instances need rate limiting at the trusted edge.
+- The floor plan is a responsive, data-driven grid rather than a drag-and-drop editor or a to-scale room diagram. Tables and seats are selected to filter assignments; their positions cannot currently be customized.
 - The interface provides room, table, seat, task, and status/subtask workflows; edit/delete routes exist in the API, but the client currently focuses on creation, assignment, and status progression rather than exposing every destructive/edit operation.
 - Dashboard activity chart data is illustrative UI rather than historical analytics; its totals and status breakdown use current API data.
-- The application has no account-registration, password-reset, or user-creation endpoint. Initial regular accounts are created by the seed command.
-- JWTs expire after 12 hours; logout clears the token in this browser, and there is no server-side token revocation list.
+- Password reset is not available if a user forgets their password; an administrator must provision a replacement account or an operator must implement an audited reset workflow.
 
 ## Security considerations
 
-Use a unique, high-entropy `JWT_SECRET` in deployment and keep `.env` out of source control. Serve the API and frontend over HTTPS, restrict CORS to the deployment origin, use production-grade secret storage, rotate seeded passwords, and consider adding rate limiting, token revocation, password policy enforcement, and audit logging before production use. Seed credentials are for local assessment only.
+Keep `.env` out of source control, store deployment configuration in a secret manager, serve both app and API over HTTPS, keep the frontend/API on the same site so `SameSite=Lax` works, and set only trusted HTTPS origins in `FRONTEND_ORIGINS`. Secure cookies are mandatory when `APP_ENV=production`; the `__Host-` cookie prefix additionally requires `Secure`, `Path=/`, and no `Domain`. Never run the development seed in production. Back up and protect the SQLite database because it contains user identifiers, password hashes, and session hashes. The API itself does not terminate TLS; use a correctly configured reverse proxy. Before public deployment, also configure edge-level rate limiting for multiple instances, monitoring, backups/restore tests, and an audited account recovery process.

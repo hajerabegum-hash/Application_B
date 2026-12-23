@@ -1,16 +1,17 @@
 import axios from "axios";
 import type { ClassroomTable, DashboardStats, FloorPlan, Room, Seat, Subtask, Task, User } from "./types";
 
-export const api = axios.create({ baseURL: import.meta.env.VITE_API_URL ?? "http://127.0.0.1:3000/api" });
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("classroom-token");
-  if (token) config.headers.Authorization = `Bearer ${token}`;
-  return config;
+export const api = axios.create({
+  baseURL: import.meta.env.VITE_API_URL ?? "http://127.0.0.1:3000/api",
+  withCredentials: true,
 });
 
 export const requests = {
-  login: (username: string, password: string) => api.post<{ token: string; user: User }>("/auth/login", { username, password }),
+  login: (username: string, password: string) => api.post<{ user: User }>("/auth/login", { username, password }),
   me: () => api.get<User>("/auth/me"),
+  logout: () => api.post<void>("/auth/logout"),
+  changePassword: (current_password: string, new_password: string) =>
+    api.post<void>("/auth/password", { current_password, new_password }),
   stats: () => api.get<DashboardStats>("/stats"),
   users: () => api.get<User[]>("/users"),
   rooms: () => api.get<Room[]>("/rooms"),

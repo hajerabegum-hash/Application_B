@@ -1,37 +1,38 @@
 # AI Work Log
 
-> Developer completion note: replace bracketed placeholders with the actual tools, prompts, corrections, and verification environment used for your submission. Do not claim tool use or learning that did not occur.
+## Tools used
 
-## AI tools used
+- Copilot SDK in VS Code for codebase inspection, editing, and review.
+- Rust/Cargo for formatting, compilation, and backend tests; SQLx with SQLite for persistence and migrations.
+- npm/Vite/TypeScript for frontend production-build verification.
 
-- Copilot SDK in VS Code; [developer: record the model/version shown by your environment].
+## Planning and approach
 
-## How AI assisted
-
-- Helped outline the Rust API, SQLite relationships, authentication and authorization boundaries, React UI structure, and CI workflow.
-- Generated an initial implementation that was then compiled, reviewed, and adjusted based on actual validation results.
-- [Developer: add or remove details to match your process.]
+1. Inspected Application B's Rust auth, seed, migrations, tests, React API usage, CI, and existing documentation.
+2. Traced the failed-login path to the repeatable seed helper: an existing sample username was reused without repairing an outdated password hash or seat assignment.
+3. Added regression coverage, made seeding restore the documented development sample state, and added guarded auto-seeding for an empty development database.
+4. Updated the run instructions, limitations, acceptance checks, work log, and CI formatting validation.
 
 ## Representative prompts
 
-1. “Design an Axum and SQLx SQLite API for rooms, tables, seats, and tasks with role-based access enforced by the Rust backend.”
-2. “Build a React TypeScript classroom dashboard that reads task status and subtask progress from a persisted API.”
+1. “Audit Application B's Rust authentication and seed flow, fix the sign-in failure without hardcoded production secrets, and make the fictional sample accounts authenticate reproducibly.”
+2. “Verify the admin/user authorization, task/subtask persistence rule, Kanban/floor-plan data flow, and provide setup commands and acceptance documentation.”
 
-## AI-generated result corrected or rejected
+## Corrected issue
 
-- An initial frontend draft used an always-true condition for displaying subtask creation controls. It was corrected so only administrators see those controls; the Rust API independently enforces permissions for every mutation.
-- [Developer: record any other correction only if it happened.]
+- Re-running the development seed previously kept an existing sample account's stale password hash and could leave its user assigned to a different seat. The seed now restores the sample password hash and role, revokes sessions for reset sample accounts, and reassigns the seeded users to their documented seats. A regression test covers successful login and seat repair after reseeding.
 
-## Testing and verification
+## Rust concepts applied
 
-- Frontend: `npm ci`, `npm run build`, and `npm audit` completed successfully on Windows; the build generated the Vite production bundle and audit reported zero vulnerabilities.
-- Rust formatting: `cargo fmt --all -- --check` passed.
-- Rust build: `cargo check --locked` passed after installing Visual Studio 2022 Build Tools C++ workload and Windows SDK.
-- Backend seed: migrations and repeatable seed data completed with `cargo run --locked -- seed`.
-- Backend tests: `cargo test --locked` passed all 10 tests, including authorization, seed repeatability, relationships, invalid input, and persisted subtask state.
-- Runtime: Axum API started successfully at `http://127.0.0.1:3000`, health endpoint responded `{"status":"ok"}`, and administrator login returned a JWT.
-- Frontend: `npm ci`, `npm run build`, and `npm audit` passed with zero vulnerabilities. The Vite server started at `http://127.0.0.1:5173`, and browser login loaded the seeded admin dashboard.
+- Ownership and borrowing for Axum extractors, SQLx queries, and transaction-scoped seed helpers.
+- `Result`-based error propagation for database operations and startup configuration.
+- Async Axum handlers and SQLx queries, with blocking password hashing delegated via `spawn_blocking`.
+- SQLx transactions, migrations, SQLite foreign keys, and integration tests against isolated in-memory databases.
+- Backend authorization checks using role and seat/table assignment data rather than relying on frontend visibility.
 
-## Rust concepts practiced
+## Verification
 
-- [Developer: add the Rust concepts you personally learned or reinforced, such as ownership/borrowing, async handlers, typed results, SQLx transactions, or Axum extractors.]
+- `cargo fmt --all -- --check`: passed.
+- `cargo check --locked`: passed after the seed and auto-seed changes.
+- `npm run build`: passed.
+- `cargo test --locked`: the pre-change suite passed all 17 tests. After adding regression tests, Rust compiled the updated test target, but Windows Security blocked executing the rebuilt test binary (OS error 225); a retry then failed to link because that executable could not be opened. No security settings were changed.

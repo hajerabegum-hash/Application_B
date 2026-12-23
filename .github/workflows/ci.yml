@@ -21,6 +21,10 @@ jobs:
         with:
           workspaces: backend
 
+      - name: Check Rust formatting
+        working-directory: backend
+        run: cargo fmt --all -- --check
+
       - name: Check backend
         working-directory: backend
         run: cargo check --locked

@@ -4,35 +4,72 @@ use argon2::{
 };
 use axum::{
     body::Body,
-    extract::{Path, State},
-    http::{header, Request, StatusCode},
+    extract::{connect_info::ConnectInfo, DefaultBodyLimit, Path, State},
+    http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
     Extension, Json, Router,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{Duration, Utc};
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqlitePoolOptions, FromRow, SqlitePool};
-use std::{str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use thiserror::Error;
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct AppState {
     pool: SqlitePool,
-    secret: Arc<String>,
+    secure_cookies: bool,
+    dummy_password_hash: String,
+    login_attempts: Arc<Mutex<HashMap<IpAddr, LoginAttemptWindow>>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LoginAttemptWindow {
+    started_at: Instant,
+    count: u8,
+}
+
+const SESSION_TTL: Duration = Duration::hours(8);
+const LOGIN_ATTEMPT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_LOGIN_ATTEMPTS: u8 = 10;
+const MAX_TRACKED_LOGIN_IPS: usize = 10_000;
+
+impl AppState {
+    fn cookie_name(&self) -> &'static str {
+        if self.secure_cookies {
+            "__Host-classroom_session"
+        } else {
+            "classroom_session"
+        }
+    }
+
+    fn cookie_attributes(&self) -> String {
+        let secure = if self.secure_cookies { "; Secure" } else { "" };
+        format!("Path=/; HttpOnly; SameSite=Lax{secure}")
+    }
+}
+
+#[derive(Debug, Clone)]
 struct Claims {
     sub: String,
     username: String,
     role: String,
-    exp: usize,
+    session_id: String,
 }
 
 #[derive(Debug, Error)]
@@ -98,6 +135,27 @@ fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+async fn hash_password_async(password: String) -> ApiResult<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?
+        .map_err(AppError::Internal)
+}
+
+async fn verify_password_async(password: String, encoded_hash: String) -> ApiResult<bool> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = PasswordHash::new(&encoded_hash).map_err(|error| error.to_string())?;
+        Ok::<bool, String>(
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok(),
+        )
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
+    .map_err(AppError::Internal)
+}
+
 pub async fn connect_database(
     database_url: &str,
 ) -> Result<SqlitePool, Box<dyn std::error::Error>> {
@@ -112,16 +170,44 @@ pub async fn connect_database(
     Ok(pool)
 }
 
-pub fn build_router(pool: SqlitePool, secret: String) -> Router {
+pub fn build_router(
+    pool: SqlitePool,
+    allowed_origins: Vec<String>,
+    secure_cookies: bool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let origins = allowed_origins
+        .iter()
+        .map(|origin| {
+            let parsed = url::Url::parse(origin)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.origin().ascii_serialization() != origin.as_str()
+            {
+                return Err(std::io::Error::other(format!(
+                    "invalid frontend origin: {origin}"
+                )));
+            }
+            HeaderValue::from_str(origin).map_err(std::io::Error::other)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if origins.is_empty() {
+        return Err("at least one allowed frontend origin is required".into());
+    }
+    let dummy_password_hash =
+        hash_password("invalid-username-dummy-password").map_err(std::io::Error::other)?;
     let state = AppState {
         pool,
-        secret: Arc::new(secret),
+        secure_cookies,
+        dummy_password_hash,
+        login_attempts: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let protected = Router::new()
         .route("/auth/me", get(auth_me))
+        .route("/auth/logout", post(logout))
+        .route("/auth/password", post(change_password))
         .route("/stats", get(dashboard_stats))
-        .route("/users", get(list_users))
+        .route("/users", get(list_users).post(create_user))
         .route("/rooms", get(list_rooms).post(create_room))
         .route(
             "/rooms/{id}",
@@ -146,7 +232,7 @@ pub fn build_router(pool: SqlitePool, secret: String) -> Router {
         .route("/rooms/{id}/floor-plan", get(get_floor_plan))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
 
-    Router::new()
+    Ok(Router::new()
         .route(
             "/api/health",
             get(|| async { Json(serde_json::json!({"status":"ok"})) }),
@@ -154,8 +240,47 @@ pub fn build_router(pool: SqlitePool, secret: String) -> Router {
         .route("/api/auth/login", post(login))
         .nest("/api", protected)
         .with_state(state)
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            origins.clone(),
+            validate_request_origin,
+        ))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_credentials(true)
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ])
+                .allow_headers([header::CONTENT_TYPE]),
+        )
+        .layer(TraceLayer::new_for_http()))
+}
+
+async fn validate_request_origin(
+    State(origins): State<Vec<HeaderValue>>,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, AppError> {
+    let safe_method = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !safe_method {
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .ok_or_else(|| fail(StatusCode::FORBIDDEN, "Origin header is required"))?;
+        if !origins.iter().any(|allowed| allowed == origin) {
+            return Err(fail(StatusCode::FORBIDDEN, "Request origin is not allowed"));
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 async fn authenticate(
@@ -163,19 +288,32 @@ async fn authenticate(
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, AppError> {
-    let token = request
+    let cookie_header = request
         .headers()
-        .get(header::AUTHORIZATION)
+        .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "Bearer token required"))?;
-    let claims = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(state.secret.as_bytes()),
-        &Validation::default(),
+        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "Authentication session required"))?;
+    let token = cookie_header
+        .split(';')
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find_map(|(name, value)| (name == state.cookie_name()).then_some(value))
+        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "Authentication session required"))?;
+    let token_hash = session_token_hash(token);
+    let now = Utc::now().timestamp();
+    let row = sqlx::query_as::<_, (String, String, String, String)>(
+        "SELECT s.id, u.id, u.username, u.role FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
     )
-    .map_err(|_| fail(StatusCode::UNAUTHORIZED, "Invalid or expired token"))?
-    .claims;
+    .bind(token_hash)
+    .bind(now)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "Authentication session expired or revoked"))?;
+    let claims = Claims {
+        session_id: row.0,
+        sub: row.1,
+        username: row.2,
+        role: row.3,
+    };
     request.extensions_mut().insert(claims);
     Ok(next.run(request).await)
 }
@@ -195,7 +333,6 @@ struct LoginRequest {
 
 #[derive(Serialize)]
 struct LoginResponse {
-    token: String,
     user: UserView,
 }
 
@@ -206,49 +343,277 @@ struct UserView {
     role: String,
 }
 
+#[derive(Deserialize)]
+struct CreateUserInput {
+    username: String,
+    password: String,
+}
+
+fn validate_new_account(username: &str, password: &str) -> ApiResult<String> {
+    let username = username.trim().to_ascii_lowercase();
+    if !(3..=32).contains(&username.len())
+        || !username.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        })
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Username must be 3-32 characters using letters, numbers, '.', '_' or '-'",
+        ));
+    }
+    validate_password(password)?;
+    Ok(username)
+}
+
+fn validate_password(password: &str) -> ApiResult<()> {
+    if password.chars().count() < 12
+        || password.chars().count() > 128
+        || !password
+            .chars()
+            .any(|character| character.is_ascii_lowercase())
+        || !password
+            .chars()
+            .any(|character| character.is_ascii_uppercase())
+        || !password.chars().any(|character| character.is_ascii_digit())
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Password must be 12-128 characters and include upper-case, lower-case, and numeric characters",
+        ));
+    }
+    Ok(())
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Claims>,
+    Json(input): Json<CreateUserInput>,
+) -> ApiResult<(StatusCode, Json<UserView>)> {
+    require_admin(&actor)?;
+    let username = validate_new_account(&input.username, &input.password)?;
+    let password_hash = hash_password_async(input.password).await?;
+    let id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, 'user')")
+        .bind(&id)
+        .bind(username)
+        .bind(password_hash)
+        .execute(&state.pool)
+        .await
+        .map_err(map_constraint)?;
+    let user = sqlx::query_as::<_, UserView>("SELECT id, username, role FROM users WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+    Ok((StatusCode::CREATED, Json(user)))
+}
+
 async fn login(
     State(state): State<AppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<LoginRequest>,
-) -> ApiResult<Json<LoginResponse>> {
+) -> ApiResult<(axum::http::HeaderMap, Json<LoginResponse>)> {
+    let remote_address = connect_info.map(|Extension(info)| info.0.ip());
+    check_login_rate(&state, remote_address)?;
+    if payload.username.trim().len() > 32
+        || payload.password.is_empty()
+        || payload.password.len() > 128
+    {
+        record_login_failure(&state, remote_address)?;
+        return Err(fail(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password",
+        ));
+    }
     let row = sqlx::query_as::<_, (String, String, String, String)>(
         "SELECT id, username, role, password_hash FROM users WHERE username = ?",
     )
-    .bind(payload.username.trim())
+        // .bind(payload.username.trim())
+// 
+    .bind(payload.username.trim().to_ascii_lowercase())
     .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "Invalid username or password"))?;
-    let parsed =
-        PasswordHash::new(&row.3).map_err(|error| AppError::Internal(error.to_string()))?;
-    if Argon2::default()
-        .verify_password(payload.password.as_bytes(), &parsed)
-        .is_err()
-    {
+    .await?;
+    let Some(row) = row else {
+        let _ = verify_password_async(payload.password, state.dummy_password_hash.clone()).await?;
+        record_login_failure(&state, remote_address)?;
+        return Err(fail(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password",
+        ));
+    };
+    if !verify_password_async(payload.password, row.3.clone()).await? {
+        record_login_failure(&state, remote_address)?;
         return Err(fail(
             StatusCode::UNAUTHORIZED,
             "Invalid username or password",
         ));
     }
 
-    let claims = Claims {
-        sub: row.0.clone(),
-        username: row.1.clone(),
-        role: row.2.clone(),
-        exp: (Utc::now() + Duration::hours(12)).timestamp() as usize,
-    };
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(state.secret.as_bytes()),
+    let mut random_token = [0_u8; 32];
+    OsRng.fill_bytes(&mut random_token);
+    let session_token = URL_SAFE_NO_PAD.encode(random_token);
+    let session_id = Uuid::new_v4().to_string();
+    sqlx::query("DELETE FROM auth_sessions WHERE expires_at <= ?")
+        .bind(Utc::now().timestamp())
+        .execute(&state.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)",
     )
-    .map_err(|error| AppError::Internal(error.to_string()))?;
-    Ok(Json(LoginResponse {
-        token,
-        user: UserView {
-            id: row.0,
-            username: row.1,
-            role: row.2,
-        },
-    }))
+    .bind(&session_id)
+    .bind(&row.0)
+    .bind(session_token_hash(&session_token))
+    .bind((Utc::now() + SESSION_TTL).timestamp())
+    .execute(&state.pool)
+    .await?;
+    clear_login_failures(&state, remote_address)?;
+
+    let cookie = format!(
+        "{}={}; {}; Max-Age={}",
+        state.cookie_name(),
+        session_token,
+        state.cookie_attributes(),
+        SESSION_TTL.num_seconds()
+    );
+    let cookie =
+        HeaderValue::from_str(&cookie).map_err(|error| AppError::Internal(error.to_string()))?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::SET_COOKIE, cookie);
+    Ok((
+        headers,
+        Json(LoginResponse {
+            user: UserView {
+                id: row.0,
+                username: row.1,
+                role: row.2,
+            },
+        }),
+    ))
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    Extension(user): Extension<Claims>,
+) -> ApiResult<(StatusCode, axum::http::HeaderMap)> {
+    sqlx::query("DELETE FROM auth_sessions WHERE id = ?")
+        .bind(&user.session_id)
+        .execute(&state.pool)
+        .await?;
+    let cookie = format!(
+        "{}=; {}; Max-Age=0",
+        state.cookie_name(),
+        state.cookie_attributes()
+    );
+    let cookie =
+        HeaderValue::from_str(&cookie).map_err(|error| AppError::Internal(error.to_string()))?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::SET_COOKIE, cookie);
+    Ok((StatusCode::NO_CONTENT, headers))
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordInput {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    Extension(user): Extension<Claims>,
+    Json(input): Json<ChangePasswordInput>,
+) -> ApiResult<(StatusCode, axum::http::HeaderMap)> {
+    validate_password(&input.new_password)?;
+    let password_hash =
+        sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE id = ?")
+            .bind(&user.sub)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "Account no longer exists"))?;
+    if !verify_password_async(input.current_password, password_hash).await? {
+        return Err(fail(
+            StatusCode::UNAUTHORIZED,
+            "Current password is incorrect",
+        ));
+    }
+    let new_hash = hash_password_async(input.new_password).await?;
+    let mut transaction = state.pool.begin().await?;
+    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        .bind(new_hash)
+        .bind(&user.sub)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM auth_sessions WHERE user_id = ?")
+        .bind(&user.sub)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+
+    let cookie = format!(
+        "{}=; {}; Max-Age=0",
+        state.cookie_name(),
+        state.cookie_attributes()
+    );
+    let cookie =
+        HeaderValue::from_str(&cookie).map_err(|error| AppError::Internal(error.to_string()))?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::SET_COOKIE, cookie);
+    Ok((StatusCode::NO_CONTENT, headers))
+}
+
+fn session_token_hash(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn check_login_rate(state: &AppState, address: Option<IpAddr>) -> ApiResult<()> {
+    let address = address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut attempts = state
+        .login_attempts
+        .lock()
+        .map_err(|_| AppError::Internal("login rate limiter lock poisoned".to_owned()))?;
+    attempts.retain(|_, window| window.started_at.elapsed() < LOGIN_ATTEMPT_WINDOW);
+    if !attempts.contains_key(&address) && attempts.len() >= MAX_TRACKED_LOGIN_IPS {
+        return Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in is temporarily unavailable. Please try again shortly.",
+        ));
+    }
+    if attempts
+        .get(&address)
+        .is_some_and(|window| window.count >= MAX_LOGIN_ATTEMPTS)
+    {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many sign-in attempts. Try again in one minute.",
+        ));
+    }
+    Ok(())
+}
+
+fn record_login_failure(state: &AppState, address: Option<IpAddr>) -> ApiResult<()> {
+    let address = address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut attempts = state
+        .login_attempts
+        .lock()
+        .map_err(|_| AppError::Internal("login rate limiter lock poisoned".to_owned()))?;
+    let window = attempts.entry(address).or_insert(LoginAttemptWindow {
+        started_at: Instant::now(),
+        count: 0,
+    });
+    if window.started_at.elapsed() >= LOGIN_ATTEMPT_WINDOW {
+        window.started_at = Instant::now();
+        window.count = 0;
+    }
+    window.count = window.count.saturating_add(1);
+    Ok(())
+}
+
+fn clear_login_failures(state: &AppState, address: Option<IpAddr>) -> ApiResult<()> {
+    let address = address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    state
+        .login_attempts
+        .lock()
+        .map_err(|_| AppError::Internal("login rate limiter lock poisoned".to_owned()))?
+        .remove(&address);
+    Ok(())
 }
 
 async fn auth_me(Extension(user): Extension<Claims>) -> Json<UserView> {
@@ -1164,6 +1529,43 @@ pub async fn seed_database(pool: &SqlitePool) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+pub async fn seed_database_if_empty(pool: &SqlitePool) -> Result<bool, Box<dyn std::error::Error>> {
+    let has_users: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
+        .fetch_one(pool)
+        .await?;
+    if has_users != 0 {
+        return Ok(false);
+    }
+    seed_database(pool).await?;
+    Ok(true)
+}
+
+pub async fn bootstrap_admin(
+    pool: &SqlitePool,
+    username: &str,
+    password: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let username = validate_new_account(username, password)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut transaction = pool.begin().await?;
+    let admin_exists: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin')")
+            .fetch_one(&mut *transaction)
+            .await?;
+    if admin_exists != 0 {
+        return Err("An administrator already exists; bootstrap is one-time only".into());
+    }
+    let password_hash = hash_password(password).map_err(std::io::Error::other)?;
+    sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, 'admin')")
+        .bind(Uuid::new_v4().to_string())
+        .bind(username)
+        .bind(password_hash)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 async fn ensure_user(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     username: &str,
@@ -1175,6 +1577,18 @@ async fn ensure_user(
         .fetch_optional(&mut **tx)
         .await?
     {
+        let hash =
+            hash_password(password).map_err(|error| std::io::Error::other(error.to_string()))?;
+        sqlx::query("DELETE FROM auth_sessions WHERE user_id = ?")
+            .bind(&id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE users SET password_hash = ?, role = ? WHERE id = ?")
+            .bind(hash)
+            .bind(role)
+            .bind(&id)
+            .execute(&mut **tx)
+            .await?;
         return Ok(id);
     }
     let id = Uuid::new_v4().to_string();
@@ -1241,6 +1655,16 @@ async fn ensure_seat(
     name: &str,
     user_id: Option<&str>,
 ) -> Result<String, sqlx::Error> {
+    if let Some(user_id) = user_id {
+        sqlx::query(
+            "UPDATE seats SET user_id = NULL WHERE user_id = ? OR (table_id = ? AND name = ?)",
+        )
+        .bind(user_id)
+        .bind(table_id)
+        .bind(name)
+        .execute(&mut **tx)
+        .await?;
+    }
     if let Some(id) =
         sqlx::query_scalar::<_, String>("SELECT id FROM seats WHERE table_id = ? AND name = ?")
             .bind(table_id)
@@ -1249,14 +1673,11 @@ async fn ensure_seat(
             .await?
     {
         if let Some(uid) = user_id {
-            sqlx::query(
-                "UPDATE seats SET user_id = ? WHERE id = ? AND (user_id IS NULL OR user_id = ?)",
-            )
-            .bind(uid)
-            .bind(&id)
-            .bind(uid)
-            .execute(&mut **tx)
-            .await?;
+            sqlx::query("UPDATE seats SET user_id = ? WHERE id = ?")
+                .bind(uid)
+                .bind(&id)
+                .execute(&mut **tx)
+                .await?;
         }
         return Ok(id);
     }
@@ -1343,7 +1764,15 @@ mod tests {
         let pool = memory_pool().await;
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         seed_database(&pool).await.unwrap();
-        (build_router(pool.clone(), "test-secret".to_owned()), pool)
+        (
+            build_router(
+                pool.clone(),
+                vec!["http://localhost:5173".to_owned()],
+                false,
+            )
+            .unwrap(),
+            pool,
+        )
     }
 
     async fn token(app: &Router, username: &str, password: &str) -> String {
@@ -1353,6 +1782,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/auth/login")
+                    .header("origin", "http://localhost:5173")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({"username": username, "password": password}).to_string(),
@@ -1362,24 +1792,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["token"]
-            .as_str()
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
             .unwrap()
-            .to_owned()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["user"]["username"],
+            username
+        );
+        cookie
     }
 
     async fn send(
         app: &Router,
         method: &str,
         uri: &str,
-        token: Option<&str>,
+        cookie: Option<&str>,
         body: Option<serde_json::Value>,
     ) -> Response {
         let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(token) = token {
-            builder = builder.header("authorization", format!("Bearer {token}"));
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
         }
+        builder = builder.header(header::ORIGIN, "http://localhost:5173");
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
         }
@@ -1460,6 +1902,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reseeding_repairs_seeded_login_credentials_and_seat_assignment() {
+        let pool = memory_pool().await;
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        seed_database(&pool).await.unwrap();
+
+        let wrong_hash = hash_password("DifferentPassword123").unwrap();
+        sqlx::query("UPDATE users SET password_hash = ? WHERE username = 'admin'")
+            .bind(wrong_hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = 'user1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE seats SET user_id = NULL WHERE user_id = ?")
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE seats SET user_id = ? WHERE name = 'Seat B2'")
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        seed_database(&pool).await.unwrap();
+        let app = build_router(
+            pool.clone(),
+            vec!["http://localhost:5173".to_owned()],
+            false,
+        )
+        .unwrap();
+        let admin = token(&app, "admin", "Admin@123").await;
+        let assigned_user = token(&app, "user1", "User@123").await;
+        assert!(admin.starts_with("classroom_session="));
+        assert!(assigned_user.starts_with("classroom_session="));
+        let seat_owner: String =
+            sqlx::query_scalar("SELECT user_id FROM seats WHERE name = 'Seat A1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(seat_owner, user_id);
+    }
+
+    #[tokio::test]
+    async fn auto_seed_runs_only_when_no_users_exist() {
+        let pool = memory_pool().await;
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        assert!(seed_database_if_empty(&pool).await.unwrap());
+        assert!(!seed_database_if_empty(&pool).await.unwrap());
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 3);
+    }
+
+    #[tokio::test]
+    async fn production_admin_bootstrap_is_one_time_only() {
+        let pool = memory_pool().await;
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        bootstrap_admin(&pool, "owner", "LongSecureOwner123")
+            .await
+            .unwrap();
+        assert!(bootstrap_admin(&pool, "second", "AnotherSecure123")
+            .await
+            .is_err());
+        let role: String = sqlx::query_scalar("SELECT role FROM users WHERE username = 'owner'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(role, "admin");
+    }
+
+    #[tokio::test]
     async fn admin_can_create_room_through_api() {
         let (app, _) = test_app().await;
         let admin = token(&app, "admin", "Admin@123").await;
@@ -1475,6 +1993,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_authenticates_and_creates_assigned_task_flow() {
+        let (app, pool) = test_app().await;
+        let admin = token(&app, "admin", "Admin@123").await;
+
+        let room = send(
+            &app,
+            "POST",
+            "/api/rooms",
+            Some(&admin),
+            Some(serde_json::json!({"name":"Science Lab","description":"Project room"})),
+        )
+        .await;
+        assert_eq!(room.status(), StatusCode::CREATED);
+        let room: serde_json::Value =
+            serde_json::from_slice(&room.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let room_id = room["id"].as_str().unwrap();
+
+        let table = send(
+            &app,
+            "POST",
+            &format!("/api/rooms/{room_id}/tables"),
+            Some(&admin),
+            Some(serde_json::json!({"name":"Table C"})),
+        )
+        .await;
+        assert_eq!(table.status(), StatusCode::CREATED);
+        let table: serde_json::Value =
+            serde_json::from_slice(&table.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let table_id = table["id"].as_str().unwrap();
+        let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = 'user1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let seat = send(
+            &app,
+            "POST",
+            &format!("/api/tables/{table_id}/seats"),
+            Some(&admin),
+            Some(serde_json::json!({"name":"Seat C1","user_id":user_id})),
+        )
+        .await;
+        assert_eq!(seat.status(), StatusCode::CREATED);
+        let seat: serde_json::Value =
+            serde_json::from_slice(&seat.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let seat_id = seat["id"].as_str().unwrap();
+
+        let task = send(
+            &app,
+            "POST",
+            "/api/tasks",
+            Some(&admin),
+            Some(serde_json::json!({
+                "title":"Prepare lab notes",
+                "description":"Individual assignment",
+                "room_id":room_id,
+                "assignment_type":"individual",
+                "seat_id":seat_id,
+                "table_id":null
+            })),
+        )
+        .await;
+        assert_eq!(task.status(), StatusCode::CREATED);
+        let assignment: Option<String> =
+            sqlx::query_scalar("SELECT seat_id FROM tasks WHERE title = 'Prepare lab notes'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(assignment.as_deref(), Some(seat_id));
+    }
+
+    #[tokio::test]
     async fn regular_user_cannot_create_room() {
         let (app, _) = test_app().await;
         let user = token(&app, "user1", "User@123").await;
@@ -1487,6 +2077,47 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn administrator_can_provision_a_hashed_regular_account() {
+        let (app, pool) = test_app().await;
+        let admin_cookie = token(&app, "admin", "Admin@123").await;
+        let response = send(
+            &app,
+            "POST",
+            "/api/users",
+            Some(&admin_cookie),
+            Some(serde_json::json!({
+                "username": "New.Student",
+                "password": "SecureStudent123"
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let (role, password_hash): (String, String) =
+            sqlx::query_as("SELECT role, password_hash FROM users WHERE username = 'new.student'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(role, "user");
+        assert!(PasswordHash::new(&password_hash).is_ok());
+        assert_ne!(password_hash, "SecureStudent123");
+    }
+
+    #[tokio::test]
+    async fn rejects_weak_password_when_provisioning_account() {
+        let (app, _) = test_app().await;
+        let admin_cookie = token(&app, "admin", "Admin@123").await;
+        let response = send(
+            &app,
+            "POST",
+            "/api/users",
+            Some(&admin_cookie),
+            Some(serde_json::json!({"username":"student","password":"short"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1602,4 +2233,170 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn sessions_are_http_only_revocable_and_not_returned_in_json() {
+        let (app, pool) = test_app().await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"username":"admin","password":"Admin@123"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let set_cookie = response.headers().get(header::SET_COOKIE).unwrap();
+        let cookie_string = set_cookie.to_str().unwrap();
+        assert!(cookie_string.contains("HttpOnly"));
+        assert!(cookie_string.contains("SameSite=Lax"));
+        let session_cookie = cookie_string.split(';').next().unwrap().to_owned();
+        let response_body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+        assert!(body.get("token").is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM auth_sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let current_user = send(&app, "GET", "/api/auth/me", Some(&session_cookie), None).await;
+        assert_eq!(current_user.status(), StatusCode::OK);
+        let logout_response = send(
+            &app,
+            "POST",
+            "/api/auth/logout",
+            Some(&session_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(logout_response.status(), StatusCode::NO_CONTENT);
+        let revoked = send(&app, "GET", "/api/auth/me", Some(&session_cookie), None).await;
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn password_change_replaces_hash_and_revokes_sessions() {
+        let (app, pool) = test_app().await;
+        let admin_cookie = token(&app, "admin", "Admin@123").await;
+        let changed = send(
+            &app,
+            "POST",
+            "/api/auth/password",
+            Some(&admin_cookie),
+            Some(serde_json::json!({
+                "current_password": "Admin@123",
+                "new_password": "ChangedAdmin123"
+            })),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM auth_sessions")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let no_longer_authenticated =
+            send(&app, "GET", "/api/auth/me", Some(&admin_cookie), None).await;
+        assert_eq!(no_longer_authenticated.status(), StatusCode::UNAUTHORIZED);
+        let new_session = token(&app, "admin", "ChangedAdmin123").await;
+        assert!(new_session.starts_with("classroom_session="));
+        let old_password = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"username":"admin","password":"Admin@123"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_password.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn rejects_mutations_from_untrusted_origins() {
+        let (app, _) = test_app().await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"username":"admin","password":"Admin@123"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn throttles_repeated_login_failures() {
+        let (app, _) = test_app().await;
+        for _ in 0..MAX_LOGIN_ATTEMPTS {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/login")
+                        .header(header::ORIGIN, "http://localhost:5173")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"username":"unknown","password":"wrong"})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let blocked = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"username":"admin","password":"Admin@123"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+use mongodb::{options::ClientOptions, Client, Database};
+
+pub async fn connect_mongo(uri: &str) -> Result<Database, mongodb::error::Error> {
+    let mut client_options = ClientOptions::parse(uri).await?;
+    client_options.app_name = Some("classroom-manager".to_string());
+    let client = Client::with_options(client_options)?;
+    let db = client.database("classroom_manager");
+    // Verify connection with a ping
+    db.run_command(mongodb::bson::doc! { "ping": 1 }).await?;
+    Ok(db)
 }

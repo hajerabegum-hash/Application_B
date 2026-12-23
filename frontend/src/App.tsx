@@ -4,7 +4,7 @@ import {
   AlertCircle, ArrowRight, Bell, BookOpenCheck, Check, ChevronDown, CircleHelp, ClipboardList,
   DoorOpen, LayoutDashboard, LogOut, Map, Menu, Plus, Search, Settings2, Users,
 } from "lucide-react";
-import { requests } from "./api";
+import { api, requests } from "./api";
 import type { ClassroomTable, DashboardStats, FloorPlan, Room, Seat, Subtask, Task, User } from "./types";
 
 const columns: { id: Task["status"]; label: string; tone: string }[] = [
@@ -20,19 +20,29 @@ function App() {
   const location = useLocation();
 
   useEffect(() => {
-    if (!localStorage.getItem("classroom-token")) { setBooting(false); return; }
-    requests.me().then(({ data }) => setUser(data)).catch(() => localStorage.removeItem("classroom-token")).finally(() => setBooting(false));
+    requests.me().then(({ data }) => setUser(data)).catch(() => setUser(null)).finally(() => setBooting(false));
   }, []);
-
   const login = async (username: string, password: string) => {
     try {
       const { data } = await requests.login(username, password);
-      localStorage.setItem("classroom-token", data.token);
       setUser(data.user);
       setError("");
-    } catch { setError("Sign in failed. Check your username and password."); }
+    } catch (requestError) {
+      const status = (requestError as { response?: { status?: number } }).response?.status;
+      setError(status === 429
+        ? "Too many sign-in attempts. Please wait a minute and try again."
+        : "Sign in failed. Check your username and password.");
+    }
   };
-  const logout = () => { localStorage.removeItem("classroom-token"); setUser(null); };
+  const logout = async () => {
+    try {
+      await requests.logout();
+    } catch {
+      setError("Sign out could not invalidate your session on the server.");
+    } finally {
+      setUser(null);
+    }
+  };
   if (booting) return <div className="loading-screen">Loading your workspace…</div>;
   if (!user) return <Login onLogin={login} error={error} />;
 
@@ -44,6 +54,7 @@ function App() {
     { to: "/kanban", label: "Kanban board", icon: BookOpenCheck },
     { to: "/floor-plan", label: "Floor plan", icon: Map },
     { to: "/users", label: "Users", icon: Users, admin: true },
+    { to: "/account", label: "Account security", icon: Settings2 },
   ].filter((item) => !item.admin || user.role === "admin");
 
   return <div className="app-shell">
@@ -55,7 +66,6 @@ function App() {
           <Icon size={18} strokeWidth={1.8} /><span>{label}</span>{label === "Tasks" && <span className="nav-dot" />}
         </NavLink>)}</nav>
       <div className="sidebar-bottom">
-        <button className="nav-item plain"><Settings2 size={18} />Settings</button>
         <div className="account-card"><div className="avatar">{user.username.slice(0, 1).toUpperCase()}</div><div className="account-info"><b>{user.username}</b><small>{user.role === "admin" ? "Administrator" : "Student"}</small></div><button aria-label="Log out" className="icon-btn" onClick={logout}><LogOut size={17} /></button></div>
       </div>
     </aside>
@@ -70,6 +80,7 @@ function App() {
           <Route path="/kanban" element={<Kanban user={user} />} />
           <Route path="/floor-plan" element={<FloorPlanPage />} />
           <Route path="/users" element={<UsersPage />} />
+          <Route path="/account" element={<AccountPage onPasswordChanged={() => { setError("Password changed. Sign in with your new password."); setUser(null); }} />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </div>
@@ -79,8 +90,8 @@ function App() {
 }
 
 function Login({ onLogin, error }: { onLogin: (username: string, password: string) => void; error: string }) {
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("Admin@123");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   return <div className="login-page"><div className="login-card">
     <div className="brand login-brand"><div className="brand-mark"><BookOpenCheck size={19} /></div><div><strong>Classroom</strong><small>PROJECT WORKSPACE</small></div></div>
     <div className="login-heading"><span className="eyebrow">WELCOME BACK</span><h1>Sign in to your workspace</h1><p>Manage your classroom tasks and team progress.</p></div>
@@ -89,7 +100,7 @@ function Login({ onLogin, error }: { onLogin: (username: string, password: strin
       <label>Password<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
       {error && <div className="error-message"><AlertCircle size={16} />{error}</div>}
       <button className="button primary full" type="submit">Sign in <ArrowRight size={17} /></button>
-    </form><div className="login-hint">Demo: admin / Admin@123 &nbsp;·&nbsp; user1 / User@123</div>
+    </form>
   </div></div>;
 }
 
@@ -242,9 +253,63 @@ function FloorPlanPage() {
 }
 
 function UsersPage() {
-  const [users, setUsers] = useState<User[]>([]); const [error, setError] = useState("");
-  useEffect(() => { requests.users().then(({ data }) => setUsers(data)).catch(() => setError("Could not load users.")); }, []);
-  return <><PageTitle eyebrow="ADMINISTRATION" title="Users" description="Accounts available for classroom assignments." />{error && <Notice message={error} />}<div className="panel"><div className="panel-heading"><div><h2>Workspace members</h2><p>Regular users can see only tasks assigned to their seat or table.</p></div><span className="mini-pill">{users.length} members</span></div><div className="table-scroll"><table><thead><tr><th>USER</th><th>USERNAME</th><th>ROLE</th><th>ACCESS</th></tr></thead><tbody>{users.map(user => <tr key={user.id}><td><div className="member-name"><span className="avatar">{user.username[0].toUpperCase()}</span><b>{user.username}</b></div></td><td>{user.username}</td><td><span className={`role-pill ${user.role}`}>{user.role}</span></td><td>{user.role === "admin" ? "Full workspace access" : "Assigned tasks only"}</td></tr>)}</tbody></table></div></div></>;
+  const [users, setUsers] = useState<User[]>([]);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const refresh = useCallback(() => {
+    requests.users().then(({ data }) => setUsers(data)).catch(() => setError("Could not load users."));
+  }, []);
+  useEffect(() => { refresh(); }, [refresh]);
+  const create = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    try {
+      await api.post<User>("/users", { username, password });
+      setUsername("");
+      setPassword("");
+      refresh();
+    } catch (requestError) {
+      const response = (requestError as { response?: { data?: { error?: string } } }).response;
+      setError(response?.data?.error ?? "Could not create account.");
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <>
+    <PageTitle eyebrow="ADMINISTRATION" title="Users" description="Manage workspace accounts and seat access." />
+    {error && <Notice message={error} />}
+    <div className="management-grid">
+      <div className="panel"><div className="panel-heading"><div><h2>Workspace members</h2><p>Regular users can see only tasks assigned to their seat or table.</p></div><span className="mini-pill">{users.length} members</span></div><div className="table-scroll"><table><thead><tr><th>USER</th><th>USERNAME</th><th>ROLE</th><th>ACCESS</th></tr></thead><tbody>{users.map(user => <tr key={user.id}><td><div className="member-name"><span className="avatar">{user.username[0].toUpperCase()}</span><b>{user.username}</b></div></td><td>{user.username}</td><td><span className={`role-pill ${user.role}`}>{user.role}</span></td><td>{user.role === "admin" ? "Full workspace access" : "Assigned tasks only"}</td></tr>)}</tbody></table></div></div>
+      <section className="panel form-panel"><h2>Create a user account</h2><p>New accounts are regular users. Assign them to a seat from Tables &amp; seats.</p><form onSubmit={create}><label>Username<input autoComplete="off" minLength={3} maxLength={32} value={username} onChange={event => setUsername(event.target.value)} placeholder="e.g. student.name" required /></label><label>Initial password<input autoComplete="new-password" type="password" minLength={12} value={password} onChange={event => setPassword(event.target.value)} required /><small className="field-hint">12-128 characters with uppercase, lowercase, and a number. The user can change it under Account security.</small></label><button className="button primary full" disabled={saving}>{saving ? "Creating…" : <><Plus size={16} /> Create account</>}</button></form></section>
+    </div>
+  </>;
+}
+
+function AccountPage({ onPasswordChanged }: { onPasswordChanged: () => void }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  const changePassword = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setMessage("");
+    try {
+      await requests.changePassword(currentPassword, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      onPasswordChanged();
+    } catch (requestError) {
+      const response = (requestError as { response?: { data?: { error?: string } } }).response;
+      setMessage(response?.data?.error ?? "Could not change your password.");
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <><PageTitle eyebrow="ACCOUNT" title="Account security" description="Change your password to keep your account protected." />{message && <Notice message={message} />}<section className="panel form-panel security-form"><h2>Change password</h2><p>Changing your password signs out all active sessions.</p><form onSubmit={changePassword}><label>Current password<input autoComplete="current-password" type="password" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} required /></label><label>New password<input autoComplete="new-password" type="password" minLength={12} maxLength={128} value={newPassword} onChange={event => setNewPassword(event.target.value)} required /><small className="field-hint">12-128 characters with uppercase, lowercase, and a number.</small></label><button className="button primary" disabled={saving}>{saving ? "Updating…" : "Update password"}</button></form></section></>;
 }
 
 export default App;
